@@ -346,7 +346,7 @@ def test_sdk_tools():
             create_connected_server_and_client_session(build(s)) as c,
         ):
             tools = (await c.list_tools()).tools
-            assert len(tools) == 9 and all(t.description and t.inputSchema for t in tools)
+            assert len(tools) == 11 and all(t.description and t.inputSchema for t in tools)
             assert (await c.call_tool("freefall_observe", {})).content[1].mimeType == "image/jpeg"
             assert (await c.call_tool("freefall_set_mode", {"mode": "drive"})).isError
             q = dict(name="ok", kind="predicate", instructions="Ready?")
@@ -468,6 +468,154 @@ def test_confirmation_approval_and_task_events(monkeypatch):
             await until(ws, "computer.commands")
             await send(ws, "task.finish", task_id=task.id)
             await until(ws, "task.updated", state="done")
+
+    asyncio.run(run())
+
+
+def _events(result):
+    assert not result.isError, result.content[0].text
+    return json.loads(result.content[0].text)
+
+
+def test_voice_events_and_confirm(monkeypatch):
+    """A speaker polls freefall_events and answers a confirmation with freefall_confirm."""
+    as_brain_host(monkeypatch, "macos")
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: FakeProvider())
+
+    async def run():
+        async with client("background") as (ws, s):
+            # A real-looking planner: the fake one is dry-run only and would
+            # simulate the delete instead of asking.
+            s.cfg.provider = "openrouter:test/planner"
+            s.cfg.mcp_allow_confirm = True
+            async with create_connected_server_and_client_session(build(s)) as c:
+                # Nothing has happened yet: the cursor stays where the caller is.
+                assert _events(await c.call_tool("freefall_events", {"since": 0})) == {
+                    "events": [],
+                    "cursor": 0,
+                }
+                said = asyncio.create_task(s.call("act", lines=['say "opening mail"']))
+                await until(ws, "say", text="opening mail")
+                await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
+                assert "(ok)" in (await said)[0]
+                asked = asyncio.create_task(s.call("act", lines=[DELETE]))
+                q = await until(ws, "confirm.request")
+                first = _events(await c.call_tool("freefall_events", {}))
+                kinds = [e["kind"] for e in first["events"]]
+                assert kinds == ["say", "confirm"]
+                assert first["events"][0]["text"] == "opening mail"
+                assert first["events"][1]["confirm_id"] == q["confirm_id"]
+                assert DELETE in first["events"][1]["summary"]
+                assert first["events"][1]["countdown_s"] == 60
+                # The cursor moves forward, and asking again returns only the new ones.
+                assert first["cursor"] == first["events"][-1]["seq"]
+                again = _events(await c.call_tool("freefall_events", {"since": first["cursor"]}))
+                assert again["events"] == [] and again["cursor"] == first["cursor"]
+                # Approving runs the line, the same as the app's confirm.reply.
+                answer = _events(
+                    await c.call_tool("freefall_confirm", {"confirm_id": q["confirm_id"], "approved": True})
+                )
+                assert answer == {"confirm_id": q["confirm_id"], "approved": True}
+                cmd = (await until(ws, "computer.commands"))["cmds"][0]
+                await ack(ws, cmd)
+                assert "(ok)" in (await asked)[0]
+                resolved = _events(await c.call_tool("freefall_events", {"since": first["cursor"]}))
+                assert resolved["events"][0]["kind"] == "confirm.resolved"
+                assert resolved["events"][0]["approved"] is True
+                # The same id cannot be answered twice.
+                stale = await c.call_tool("freefall_confirm", {"confirm_id": q["confirm_id"], "approved": True})
+                assert stale.isError and "unknown or expired" in stale.content[0].text
+                # The app's own confirm.reply still answers one, whether or not the tool is on.
+                s.cfg.mcp_allow_confirm = False
+                denied = asyncio.create_task(s.call("act", lines=[DELETE]))
+                q = await until(ws, "confirm.request")
+                await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=False)
+                assert "not confirmed" in (await denied)[0]
+
+    asyncio.run(run())
+
+
+def test_voice_confirm_is_off_by_default(monkeypatch):
+    """Without the opt-in the tool refuses, and an id the brain never asked about is refused."""
+    # Background, so a delete asks instead of being simulated. The planner is a
+    # stand-in: the delete line is typed, not planned.
+    as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        async with client("background") as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            async with create_connected_server_and_client_session(build(s)) as c:
+                refused = await c.call_tool("freefall_confirm", {"confirm_id": "never-asked", "approved": True})
+                assert refused.isError and "voice confirmation is off" in refused.content[0].text
+                # Turned on, an id that is not pending is still rejected.
+                s.cfg.mcp_allow_confirm = True
+                stale = await c.call_tool("freefall_confirm", {"confirm_id": "never-asked", "approved": False})
+                assert stale.isError and "unknown or expired" in stale.content[0].text
+                # Denying a real one drops the line and records the answer.
+                asked = asyncio.create_task(s.call("act", lines=[DELETE]))
+                q = await until(ws, "confirm.request")
+                answer = _events(
+                    await c.call_tool("freefall_confirm", {"confirm_id": q["confirm_id"], "approved": False})
+                )
+                assert answer["approved"] is False
+                assert "not confirmed" in (await asked)[0]
+
+    asyncio.run(run())
+
+
+def test_voice_events_drop_the_oldest():
+    """The buffer keeps a fixed number of events; the cursor still moves past the dropped ones."""
+
+    async def run():
+        async with client() as (ws, s):
+            from freefall.server.session import EVENTS_KEPT
+
+            for n in range(EVENTS_KEPT + 5):
+                await s.emit("say", text=f"line {n}")
+            async with create_connected_server_and_client_session(build(s)) as c:
+                out = _events(await c.call_tool("freefall_events", {}))
+            assert len(out["events"]) == EVENTS_KEPT
+            assert out["events"][0]["text"] == "line 5"  # the first five were dropped
+            assert out["cursor"] == EVENTS_KEPT + 5
+            # A cursor inside the dropped range still returns only what is left.
+            async with create_connected_server_and_client_session(build(s)) as c:
+                rest = _events(await c.call_tool("freefall_events", {"since": 3}))
+            assert rest["events"][0]["seq"] == 6
+
+    asyncio.run(run())
+
+
+def test_voice_events_report_a_finished_task_and_an_expiry(monkeypatch):
+    """A task that finishes, and a confirmation nobody answers, both show up."""
+
+    async def run():
+        async with client() as (ws, s):
+            # asyncio.timeout whose deadline is already past, so the confirmation
+            # expires at once. Patched only around this call: the test's own
+            # waits (until) still use the real timeout.
+            real_timeout = asyncio.timeout
+
+            def expires(_seconds):
+                return real_timeout(-1)
+
+            monkeypatch.setattr(asyncio, "timeout", expires)
+            task = s.tasks.add("send the note")
+            s.tasks.done(task.id)
+            await s.publish_tasks()
+            # Nobody answers. asyncio.timeout is patched to fire at once.
+            approved = await s.request(
+                "cnf-old", "confirm.request", 60, confirm_id="cnf-old", summary="press delete", countdown_s=60
+            )
+            monkeypatch.setattr(asyncio, "timeout", real_timeout)
+            assert approved is None
+            async with create_connected_server_and_client_session(build(s)) as c:
+                out = _events(await c.call_tool("freefall_events", {}))
+            finished, asked, expired = out["events"]
+            assert asked["kind"] == "confirm" and asked["confirm_id"] == "cnf-old"
+            assert finished["kind"] == "task" and finished["state"] == "done"
+            assert finished["title"] == "send the note" and finished["task_id"] == task.id
+            assert expired["kind"] == "confirm.resolved" and expired["approved"] is None
+            assert expired["reason"] == "expired" and expired["confirm_id"] == "cnf-old"
 
     asyncio.run(run())
 

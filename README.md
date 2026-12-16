@@ -324,8 +324,27 @@ Tools:
 | `freefall_point` | Hand one mouse step (`Click the "Apply" button`) to the optional pointer lane |
 | `freefall_stop` | Stop the planner and cancel pending commands |
 | `freefall_set_mode` | Switch between `dry-run`, `background`, `drive` and `guide` while idle |
+| `freefall_events` | What the brain said and asked since your last call (below) |
+| `freefall_confirm` | Answer one confirmation by voice. Off unless you turn it on (below) |
 
 Run `freefall serve` with the app connected and the MCP server drives the app through the same brain. With no app connected, it captures the screen itself and runs in dry-run only.
+
+### A speaker that talks and answers for you
+
+`freefall_events` is how a voice client on this Mac (a speaker server, for instance) hears Freefall. Poll it. Pass the `cursor` it returned last time as `since`; the first call uses `since: 0`. It returns the events after that cursor and a new cursor:
+
+| Event | When | Fields |
+|---|---|---|
+| `say` | The brain spoke (`say "..."`) | `text` |
+| `confirm` | A confirmation is waiting for an answer | `confirm_id`, `summary`, `countdown_s` |
+| `confirm.resolved` | That confirmation was answered, or nobody answered in time | `confirm_id`, `approved` (`true`, `false`, or `null` when it expired), `reason` (`answered` or `expired`) |
+| `task` | A task finished or was stopped | `task_id`, `title`, `state` (`done` or `stopped`) |
+
+Every event also carries `seq` (the cursor counts these) and `ts`. Only the newest 256 are kept; if your client falls behind, the oldest are gone and `seq` jumps. The events stay in memory and are read back over the same loopback control channel as the other tools. Nothing here is sent off the machine.
+
+`freefall_confirm` answers one of those confirmations the way the app's dialog does: `confirm_id` from the `confirm` event, and `approved` true to let the line run or false to drop it. A `confirm_id` that was never asked, was already answered, or has expired is rejected.
+
+It is off by default, and it has to be turned on on purpose. While it is off the tool returns an error and only the app can answer. The reason: any MCP client, including the model running the task, can call the tools, so with this on a model could approve its own sends, deletes and payments. Turn it on only for a voice client you trust, and keep that client off the model that plans the task. Set `mcp_allow_confirm = true` in `~/.config/freefall/config.toml`, or start the brain with `FREEFALL_MCP_ALLOW_CONFIRM=1`. A `freefall.toml` in the working directory cannot turn it on.
 
 ## Use any model
 
@@ -457,6 +476,7 @@ Freefall acts for you and stays out of your way, and you can always stop it:
 - **Passwords stay out.** Password and secure field values are never read or sent.
 - **No telemetry.** Timing logs stay on your machine under `runs/`. Frames go only to the model providers you choose; use a local model if that is not acceptable.
 - **MCP stays local.** HTTP binds to `127.0.0.1` and requires a bearer token. Anyone with the token can use the same brain and see screen images. Share it only with trusted clients.
+- **A voice client cannot approve by itself.** `freefall_confirm` is off unless you set `mcp_allow_confirm`. With it on, a client that holds the token can approve sends, deletes and payments, so give that token only to a speaker you trust and not to the model that plans the task.
 
 Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
 

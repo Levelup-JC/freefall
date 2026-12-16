@@ -41,6 +41,9 @@ from . import routines
 
 HEADER = struct.Struct(">BdI")
 ACTION_TIMES_KEPT = 200
+# Voice events kept for freefall_events. A speaker that falls behind drops the
+# oldest; the cursor still advances, so it can tell it missed some.
+EVENTS_KEPT = 256
 MODES = {"dry-run", "background", "drive", "guide"}
 GUIDE_HISTORY = 6  # earlier question/answer pairs a Guide follow-up sees
 # Planners with a local process to start before the first request (Codex's
@@ -221,6 +224,11 @@ class Session:
         self.serial = 0
         self.sent_cmd_id = None  # the last cmd_id sent in computer.commands (dispatch.py)
         self.pending = {}
+        # Voice events for an external speaker (say, confirmations, finished
+        # tasks). In memory only, bounded, and read back through the loopback
+        # control channel by freefall_events. Never sent anywhere else.
+        self.events = deque(maxlen=EVENTS_KEPT)
+        self.event_seq = 0
         self.audio = bytearray()
         # Push to talk ran past MAX_TALK_S: the rest is dropped and input.audio.end says so.
         self.audio_overflow = False
@@ -307,7 +315,28 @@ class Session:
 
             self.telemetry = Telemetry(cfg.runs_dir, self.clock, session_id=self.id)
 
+    def note_event(self, kind, **data):
+        """Remember one voice event for freefall_events. In memory only."""
+        self.event_seq += 1
+        self.events.append(dict(seq=self.event_seq, kind=kind, ts=self.clock.now(), **data))
+
     async def emit(self, kind, **data):
+        if kind == "say":
+            self.note_event("say", text=data.get("text", ""))
+        elif kind == "confirm.request":
+            self.note_event(
+                "confirm",
+                confirm_id=data.get("confirm_id"),
+                summary=data.get("summary", ""),
+                countdown_s=data.get("countdown_s"),
+            )
+        elif kind == "task.updated" and data.get("state") in ("done", "stopped"):
+            self.note_event(
+                "task",
+                task_id=data.get("task_id"),
+                title=data.get("title", ""),
+                state=data.get("state"),
+            )
         if self.ws is not None:
             await self.ws.send(
                 json.dumps(
@@ -342,6 +371,10 @@ class Session:
             async with asyncio.timeout(timeout):
                 return await future
         except TimeoutError:
+            # Nobody answered in time. A speaker polling freefall_events needs to
+            # hear that, because the app is told by the label going back to Working.
+            if kind == "confirm.request":
+                self.note_event("confirm.resolved", confirm_id=key, approved=None, reason="expired")
             return None
         finally:
             self.pending.pop(key, None)
@@ -350,6 +383,10 @@ class Session:
         future = self.pending.get(key)
         if future and not future.done():
             future.set_result(value)
+            # Only confirmations are answered with a bool. Command results and
+            # accessibility replies resolve the same way and are not voice events.
+            if isinstance(value, bool):
+                self.note_event("confirm.resolved", confirm_id=key, approved=value, reason="answered")
 
     def validate_mode(self, mode):
         if mode not in MODES or mode not in self.modes:
@@ -1416,6 +1453,27 @@ class Session:
             case "stop":
                 await self.stop()
                 return dict(stopped=True)
+            case "events":
+                # Voice events after `since`. The cursor is the newest event's
+                # sequence, so the next poll asks for everything after it.
+                since = int(args.get("since") or 0)
+                events = [e for e in self.events if e["seq"] > since]
+                cursor = self.events[-1]["seq"] if self.events else since
+                return dict(events=events, cursor=cursor)
+            case "confirm":
+                # Same answer the app sends as confirm.reply, but only when the
+                # user turned it on. Otherwise any MCP client, including the
+                # model driving the task, could approve its own sends.
+                if not getattr(self.cfg, "mcp_allow_confirm", False):
+                    raise ValueError(
+                        "voice confirmation is off; set mcp_allow_confirm = true "
+                        "or FREEFALL_MCP_ALLOW_CONFIRM=1 to let a voice client answer"
+                    )
+                key = args.get("confirm_id")
+                if not isinstance(key, str) or not key or key not in self.pending:
+                    raise ValueError("unknown or expired confirmation")
+                self.resolve(key, args.get("approved") is True)
+                return dict(confirm_id=key, approved=args.get("approved") is True)
             case "run_task":
                 args.pop("user", None)
                 return await self.start(**args, user=False)  # an MCP client, not the user

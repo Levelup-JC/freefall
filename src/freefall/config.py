@@ -83,6 +83,9 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "risk_timeout_s",
         "risk_fast_path",
         "confirmations",
+        # Answering a confirmation over MCP approves sends, deletes and payments.
+        # A cloned repo must not grant itself that.
+        "mcp_allow_confirm",
         "pointer",
         "dexter_url",
         "dexter_allow_cleartext",
@@ -210,6 +213,13 @@ class Config:
     # credentials). False: never ask; deny rules still apply. A client can
     # turn it off per session (session.create `confirmations: false`).
     confirmations: bool = True
+    # Let an MCP client answer a confirmation (freefall_confirm), the way the
+    # app's confirm.reply does. Off: the tool returns an error and only the app
+    # can approve. A model that can call the tool must not be able to approve
+    # its own sends, deletes and payments, so this stays off unless the user
+    # turns it on for a trusted voice client. Set FREEFALL_MCP_ALLOW_CONFIRM=1
+    # or `mcp_allow_confirm = true` in the user config.
+    mcp_allow_confirm: bool = False
 
     # pointer lane: the planner writes `point "Click the Apply button"` and a
     # pointer model does the mouse work. Off unless set. FREEFALL_POINTER and

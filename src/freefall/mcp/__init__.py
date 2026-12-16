@@ -182,6 +182,23 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         return await bridge.call("decide", questions=[q.model_dump() for q in questions])
 
     @m.tool()
+    async def freefall_events(since: int = 0) -> dict:
+        """Voice events since `since`: what the brain said (`say`), a confirmation waiting
+        for an answer (`confirm`, with confirm_id, summary and countdown_s), a confirmation
+        answered or expired (`confirm.resolved`), and a task that finished or was stopped
+        (`task`). Returns those events and a `cursor`; pass it back as `since` next time.
+        Poll this. Nothing here sends input."""
+        return await bridge.call("events", since=since)
+
+    @m.tool()
+    async def freefall_confirm(confirm_id: str, approved: bool) -> dict:
+        """Answer one confirmation the way the app's confirm dialog does: approved true runs
+        the line, false drops it. Off unless the user set mcp_allow_confirm (or
+        FREEFALL_MCP_ALLOW_CONFIRM=1); while off this returns an error and only the app can
+        answer. A confirm_id that is unknown, already answered or expired is rejected."""
+        return await bridge.call("confirm", confirm_id=confirm_id, approved=approved)
+
+    @m.tool()
     async def freefall_stop() -> dict:
         """Cancel the current task and pending commands. A fresh frame is required to resume."""
         return await bridge.call("stop")
